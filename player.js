@@ -762,6 +762,11 @@ function updatePosition() {
 
 function initSession() {
   if (!('mediaSession' in navigator)) return;
+  // Clear the skip buttons first, before anything else is set up
+  if (IOS) {
+    try { navigator.mediaSession.setActionHandler('seekbackward', null); } catch {}
+    try { navigator.mediaSession.setActionHandler('seekforward', null); } catch {}
+  }
   const set = (action, fn) => { try { navigator.mediaSession.setActionHandler(action, fn); } catch { /* unsupported */ } };
   set('play', () => { play(); });
   set('pause', () => pause());
@@ -788,6 +793,7 @@ function wireDeck(d) {
   const onEl = (ev, fn) => el.addEventListener(ev, (e) => { if (el === audio) fn(e); });
   onEl('play', () => {
     setPlayback('playing');
+    initSession();   // iPhone can forget the button setup when a new audio element takes over
     // iPhone sometimes drops the lock-screen details after a call or a deck change
     if ('mediaSession' in navigator && !navigator.mediaSession.metadata) updateSession(current());
     emit('state'); updatePosition();
