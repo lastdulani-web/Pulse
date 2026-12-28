@@ -273,9 +273,13 @@ function ensureEngine() {
       nodes = n;
       c.onstatechange = () => {
         if (c !== ctx) return;                               // an old engine that was replaced
-        if (c.state === 'interrupted') {                    // iPhone: phone call, Siri, alarm
+        if (c.state === 'interrupted') {
+          // iPhone puts the engine on hold both when the app is minimised and during a call.
+          // Minimised: the music is still meant to be playing, so wake the engine straight away.
+          // Call: iPhone also pauses the music (see the 'pause' handler), so we wait for it to end.
           suspect = true;
-          if (!audio.paused || Date.now() - lastSystemPause < 3000) callPausedAt = Date.now();
+          if (!audio.paused && !userPaused) c.resume().catch(() => {});
+          if (Date.now() - lastSystemPause < 3000) callPausedAt = Date.now();
         } else if (c.state === 'suspended') {
           suspect = true;
           if (!audio.paused) c.resume().catch(() => {});
@@ -383,7 +387,14 @@ function resumeAfterCall() {
   play();
 }
 
+// Keep the engine awake while music should be playing (minimised, locked screen...)
+function keepAlive() {
+  if (ctx && ctx.state !== 'running' && !audio.paused && !userPaused) ctx.resume().catch(() => {});
+}
+setInterval(keepAlive, 1500);
+
 document.addEventListener('visibilitychange', () => {
+  keepAlive();
   if (document.hidden) return;
   if (ctx && ctx.state !== 'running' && !audio.paused) ctx.resume().catch(() => {});
   if (callPausedAt) resumeAfterCall();
