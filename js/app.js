@@ -1,7 +1,7 @@
 import * as db from './db.js';
 import { readMeta, readLrcFile } from './meta.js';
 import { analyseBlob } from './analyse.js';
-import { createViz, extractColors, DEFAULT_COLORS } from './viz.js';
+import { createViz, extractColors, DEFAULT_COLORS, NEEDS_ENGINE } from './viz.js';
 import { initSync } from './sync.js';
 import * as P from './player.js';
 
@@ -17,7 +17,7 @@ let dragging = false;
 
 /* ---------- settings (saved on this device) ---------- */
 const DEFAULTS = {
-  bgBlur: true, sort: 'title', resume: true, shuffleDefault: false, repeatDefault: 'off',
+  theme: 'dark', bgBlur: true, sort: 'title', resume: true, shuffleDefault: false, repeatDefault: 'off',
   engine: true, crossfade: 0, trim: false, trimSense: 'normal', level: 'off',
   vizStyle: 'bars', vizColors: true, lyrSize: 'm', syncLag: '0.2',
 };
@@ -27,7 +27,8 @@ if (!['title', 'artist', 'album', 'added'].includes(settings.sort)) settings.sor
 if (!['off', 'all', 'one'].includes(settings.repeatDefault)) settings.repeatDefault = 'off';
 if (!['gentle', 'normal', 'aggressive'].includes(settings.trimSense)) settings.trimSense = 'normal';
 if (!['off', 'light', 'normal', 'strong'].includes(settings.level)) settings.level = 'off';
-if (!['bars', 'wave', 'circle'].includes(settings.vizStyle)) settings.vizStyle = 'bars';
+if (!['bars', 'wave', 'circle', 'record', 'heartbeat'].includes(settings.vizStyle)) settings.vizStyle = 'bars';
+if (!['auto', 'light', 'dark'].includes(settings.theme)) settings.theme = 'dark';
 if (!['s', 'm', 'l'].includes(settings.lyrSize)) settings.lyrSize = 'm';
 if (!['0', '0.1', '0.2', '0.3'].includes(String(settings.syncLag))) settings.syncLag = '0.2';
 settings.syncLag = String(settings.syncLag);
@@ -127,7 +128,7 @@ function renderLibrary() {
         <span class="eq" aria-hidden="true"><span></span><span></span><span></span></span>
         <span class="tail"><span class="dur">${fmtTime(t.duration)}</span><span class="fmt">${esc(t.format)}</span></span>
       </button>
-      <button class="row-del" aria-label="Delete ${esc(t.title)}"><svg class="ic sm"><use href="#i-trash"/></svg></button>
+      <button class="row-more" aria-label="Options for ${esc(t.title)}"><svg class="ic sm"><use href="#i-more"/></svg></button>
     </li>`).join('');
   if (tracks.length && !shown.length) $('#list').innerHTML = '<li class="empty"><p>No songs match your search.</p></li>';
   markRows();
@@ -146,14 +147,8 @@ $('#list').addEventListener('click', async (e) => {
   const row = e.target.closest('.row');
   if (!row) return;
   const id = +row.dataset.id;
-  if (e.target.closest('.row-del')) {
-    const t = tracks.find((x) => x.id === id);
-    if (await ask('Delete this song?', `“${t.title}” will be removed from Pulse. The original file on your device isn’t touched.`)) {
-      await db.deleteTrack(id);
-      await P.removeTrack(id);
-      await refreshLibrary();
-      toast('Song deleted');
-    }
+  if (e.target.closest('.row-more')) {
+    openSongSheet(id);
   } else if (e.target.closest('.row-main')) {
     const cur = P.current();
     if (cur && cur.id === id) { P.toggle(); return; }
@@ -335,7 +330,8 @@ function renderQueueState() {
 P.on('track', renderTrack);
 P.on('time', renderTime);
 P.on('state', renderState);
-P.on('queue', renderQueueState);
+P.on('queue', () => { renderQueueState(); renderQueue(); });
+P.on('track', renderQueue);
 P.on('error', (m) => toast(m, 3600));
 
 $('#btnPlay').addEventListener('click', P.toggle);
@@ -368,7 +364,7 @@ if (P.volumeSupported) {
 }
 
 /* close the confirm dialog when the backdrop is clicked */
-['confirm', 'settingsSheet', 'aboutSheet'].forEach((id) => $(`#${id}`).addEventListener('click', (e) => { if (e.target.id === id) e.target.close(); }));
+['confirm', 'settingsSheet', 'aboutSheet', 'songSheet', 'queueSheet'].forEach((id) => $(`#${id}`).addEventListener('click', (e) => { if (e.target.id === id) e.target.close(); }));
 
 /* desktop keyboard: space = play/pause */
 document.addEventListener('keydown', (e) => {
@@ -386,7 +382,7 @@ function syncSleep() {
 }
 function endSleep(announce) {
   clearTimeout(sleepTimer); sleepTimer = null; sleepAt = 0; sleepMin = 0;
-  if (announce) { P.audio.pause(); toast('Sleep timer: playback stopped', 4000); }
+  if (announce) { P.pause(); toast('Sleep timer: playback stopped', 4000); }
   syncSleep();
 }
 function startSleep(min) {
@@ -425,6 +421,7 @@ $('#btnAbout').addEventListener('click', () => $('#aboutSheet').showModal());
 $('#settingsClose').addEventListener('click', () => $('#settingsSheet').close());
 $('#aboutClose').addEventListener('click', () => $('#aboutSheet').close());
 
+bindSeg('#setTheme', 'theme', applyTheme);
 $('#setBlur').addEventListener('change', (e) => { settings.bgBlur = e.target.checked; saveSettings(); renderTrack(); });
 $('#setResume').addEventListener('change', (e) => { settings.resume = e.target.checked; saveSettings(); });
 $('#setShuffle').addEventListener('change', (e) => { settings.shuffleDefault = e.target.checked; saveSettings(); });
@@ -450,7 +447,8 @@ let colorToken = 0;
 const lyr = { lines: [], cur: -1, synced: false };
 let userScrollUntil = 0;
 
-const vizAvailable = () => settings.engine && P.engineSupported();
+const engineOK = () => settings.engine && P.engineSupported();
+const vizAvailable = () => !NEEDS_ENGINE[settings.vizStyle] || engineOK();
 
 function applyVizOpts() {
   viz.set({ style: settings.vizStyle, colors: settings.vizColors ? artColors : DEFAULT_COLORS });
@@ -464,6 +462,7 @@ async function updateColors(url) {
   if (tok !== colorToken) return;
   artColors = c;
   document.documentElement.style.setProperty('--art-c1', c[0]);
+  viz.set({ cover: url || null });
   applyVizOpts();
 }
 
@@ -495,9 +494,10 @@ function setStage(mode, { persist = true, boot = false } = {}) {
   $('#paneLyr').hidden = mode !== 'lyrics';
   $('#paneViz').hidden = mode !== 'viz';
   $$('#stageTabs button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mode === mode)));
-  P.setVizWanted(mode === 'viz');
+  const wantsEngine = mode === 'viz' && NEEDS_ENGINE[settings.vizStyle];
+  P.setVizWanted(wantsEngine);
   if (mode === 'viz') {
-    if (!boot) P.requestEngine();          // a tap is needed before audio can be analysed
+    if (!boot && wantsEngine) P.requestEngine();          // a tap is needed before audio can be analysed
     $('#vizMsg').hidden = vizAvailable();
     applyVizOpts();
     if (vizAvailable()) viz.start(); else viz.stop();
@@ -677,7 +677,7 @@ function syncAdvancedUI() {
   cross.value = settings.crossfade;
   setFill(cross);
   $('#crossVal').textContent = settings.crossfade ? `${settings.crossfade} s` : 'Off';
-  const eng = vizAvailable();
+  const eng = engineOK();
   $('#rowCross').classList.toggle('dim', !eng);
   $('#rowLevel').classList.toggle('dim', !eng);
   $('#rowTrimSense').classList.toggle('dim', !settings.trim);
@@ -686,7 +686,8 @@ function syncAdvancedUI() {
     : settings.engine
       ? 'Powers crossfade, the leveller and the visualiser'
       : 'Off. Crossfade, the leveller and the visualiser are unavailable. Restart the app after switching this off.';
-  $('#vizMsg').hidden = eng;
+  $('#vizMsg').hidden = vizAvailable();
+  segOn('#setTheme', settings.theme);
   updateAnalysisStatus();
 }
 
@@ -711,7 +712,7 @@ bindSwitch('#setEngine', 'engine', () => { applyAudioConfig(true); if (stageMode
 bindSwitch('#setTrim', 'trim', () => { applyAudioConfig(false); analyseCurrentIfNeeded(); });
 bindSeg('#setTrimSense', 'trimSense', () => applyAudioConfig(false));
 bindSeg('#setLevel', 'level', () => { applyAudioConfig(true); analyseCurrentIfNeeded(); });
-bindSeg('#setVizStyle', 'vizStyle', applyVizOpts);
+bindSeg('#setVizStyle', 'vizStyle', () => { applyVizOpts(); if (stageMode === 'viz') setStage('viz', { persist: false }); });
 bindSwitch('#setVizColors', 'vizColors', applyVizOpts);
 bindSeg('#setLyrSize', 'lyrSize', applyLyrSize);
 bindSeg('#setSyncLag', 'syncLag');
@@ -743,6 +744,167 @@ updateViewportGap();
 window.addEventListener('resize', updateViewportGap);
 window.addEventListener('orientationchange', () => setTimeout(updateViewportGap, 300));
 
+/* ---------- theme (Auto / Light / Dark) ---------- */
+const lightQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)') : null;
+function applyTheme() {
+  const t = settings.theme === 'auto' ? (lightQuery && lightQuery.matches ? 'light' : 'dark') : settings.theme;
+  document.documentElement.dataset.theme = t;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', t === 'light' ? '#F6ECDD' : '#0d0d0e');
+  const sub = $('#themeSub');
+  if (sub) sub.textContent = settings.theme === 'auto' ? `Auto: follows your device (now ${t})` : t === 'light' ? 'Light' : 'Dark';
+}
+if (lightQuery) (lightQuery.addEventListener ? lightQuery.addEventListener('change', applyTheme) : lightQuery.addListener(applyTheme));
+applyTheme();
+
+/* ---------- song options (⋯ on a library row) ---------- */
+let sheetSongId = null;
+function openSongSheet(id) {
+  const t = tracks.find((x) => x.id === id);
+  if (!t) return;
+  sheetSongId = id;
+  $('#ssThumb').innerHTML = thumbHTML(t);
+  $('#ssTitle').textContent = t.title;
+  $('#ssArtist').textContent = t.artist || 'Unknown artist';
+  const playing = !!P.current();
+  $('#songSheet [data-act="next"]').lastChild.textContent = playing ? 'Play next' : 'Play now';
+  $('#songSheet [data-act="queue"]').hidden = !playing;
+  $('#songSheet').showModal();
+}
+$('#songSheet').addEventListener('click', async (e) => {
+  const b = e.target.closest('button[data-act]');
+  if (!b) return;
+  const id = sheetSongId;
+  const t = tracks.find((x) => x.id === id);
+  $('#songSheet').close();
+  if (!t) return;
+  if (b.dataset.act === 'next') { const had = !!P.current(); P.playNext(id); if (had) toast(`“${t.title}” plays next`); }
+  else if (b.dataset.act === 'queue') { P.addToQueue(id); toast(`Added “${t.title}” to Up Next`); }
+  else if (b.dataset.act === 'delete') {
+    if (await ask('Delete this song?', `“${t.title}” will be removed from Pulse. The original file on your device isn’t touched.`)) {
+      await db.deleteTrack(id);
+      await P.removeTrack(id);
+      await refreshLibrary();
+      toast('Song deleted');
+    }
+  }
+});
+
+/* ---------- Playing now / Up Next ---------- */
+let showPlayed = false;
+const qRow = (t, qi, kind) => `
+  <li class="q-row ${kind}" data-qi="${qi}">
+    <button class="q-main"><span class="thumb">${thumbHTML(t)}</span>
+      <span class="meta"><b>${esc(t.title)}</b><i>${esc(t.artist || 'Unknown artist')}</i></span>
+      ${kind === 'cur' ? '<span class="eq" aria-hidden="true"><span></span><span></span><span></span></span>' : ''}
+    </button>
+    ${kind === 'up' ? `<button class="q-del" aria-label="Remove ${esc(t.title)} from Up Next"><svg class="ic sm"><use href="#i-x"/></svg></button>
+    <span class="q-grip" aria-label="Drag to reorder" role="button"><svg class="ic sm"><use href="#i-grip"/></svg></span>` : ''}
+  </li>`;
+
+function renderQueue() {
+  if (!$('#queueSheet').open) return;
+  const { queue, idx, shuffle, repeat } = P.queueInfo();
+  const map = P.S.map;
+  const prev = [], up = [];
+  queue.forEach((id, qi) => {
+    const t = map.get(id);
+    if (!t || qi === idx) return;
+    (qi < idx ? prev : up).push(qRow(t, qi, qi < idx ? 'played' : 'up'));
+  });
+  const cur = map.get(queue[idx]);
+  $('#qNow').innerHTML = cur ? qRow(cur, idx, 'cur') : '<li class="q-empty">Nothing playing</li>';
+  $('#qNow .q-row')?.classList.toggle('playing', !P.audio.paused);
+  $('#qPrevWrap').hidden = !prev.length;
+  $('#qPrev').innerHTML = prev.join('');
+  $('#qPrev').hidden = !showPlayed;
+  $('#qPrevToggle').textContent = showPlayed ? 'Hide earlier songs' : `Show earlier songs (${prev.length})`;
+  $('#qUp').innerHTML = up.join('');
+  $('#qCount').textContent = up.length ? `· ${up.length}` : '';
+  $('#qEmpty').hidden = up.length > 0;
+  $('#qClear').hidden = !up.length;
+  const notes = [];
+  if (shuffle) notes.push('Shuffle is on');
+  if (repeat === 'all') notes.push('the list starts again at the end');
+  if (repeat === 'one') notes.push('repeating this song');
+  $('#qNote').textContent = notes.length ? notes.join(' · ').replace(/^./, (c) => c.toUpperCase()) : '';
+  $('#qNote').hidden = !notes.length;
+}
+
+function openQueue() {
+  if (!P.current()) { toast('Play a song first'); return; }
+  showPlayed = false;
+  $('#queueSheet').showModal();
+  renderQueue();
+  const cur = $('#qNow');
+  if (cur) cur.scrollIntoView({ block: 'start' });
+}
+$('#btnQueue').addEventListener('click', openQueue);
+$('#miniQueue').addEventListener('click', openQueue);
+$('#queueClose').addEventListener('click', () => $('#queueSheet').close());
+$('#qPrevToggle').addEventListener('click', () => { showPlayed = !showPlayed; renderQueue(); });
+$('#qClear').addEventListener('click', async () => {
+  if (await ask('Clear Up Next?', 'The song that’s playing now keeps playing.', 'Clear')) P.clearUpNext();
+});
+P.on('state', () => { if ($('#queueSheet').open) $('#qNow .q-row')?.classList.toggle('playing', !P.audio.paused); });
+
+$('#qScroll').addEventListener('click', (e) => {
+  if (e.target.closest('.q-grip')) return;
+  const row = e.target.closest('.q-row');
+  if (!row) return;
+  const qi = +row.dataset.qi;
+  if (e.target.closest('.q-del')) { P.removeFromQueue(qi); return; }
+  if (e.target.closest('.q-main')) {
+    if (row.classList.contains('cur')) { P.toggle(); return; }
+    P.jumpTo(qi);
+  }
+});
+
+// Drag the grip to reorder Up Next
+(function dragReorder() {
+  const list = $('#qUp');
+  let drag = null;
+  list.addEventListener('pointerdown', (e) => {
+    const grip = e.target.closest('.q-grip');
+    if (!grip) return;
+    e.preventDefault();
+    const row = grip.closest('.q-row');
+    const rows = [...list.children];
+    const h = row.getBoundingClientRect().height;
+    drag = { row, rows, h, start: e.clientY, from: rows.indexOf(row), to: rows.indexOf(row), id: e.pointerId };
+    row.classList.add('dragging');
+    grip.setPointerCapture(e.pointerId);
+  });
+  list.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dy = e.clientY - drag.start;
+    drag.row.style.transform = `translateY(${dy}px)`;
+    const to = Math.max(0, Math.min(drag.rows.length - 1, drag.from + Math.round(dy / drag.h)));
+    drag.to = to;
+    drag.rows.forEach((r, i) => {
+      if (r === drag.row) return;
+      let shift = 0;
+      if (drag.from < to && i > drag.from && i <= to) shift = -drag.h;
+      if (drag.from > to && i < drag.from && i >= to) shift = drag.h;
+      r.style.transform = shift ? `translateY(${shift}px)` : '';
+    });
+    // keep scrolling while dragging near the edges
+    const box = $('#qScroll').getBoundingClientRect();
+    if (e.clientY < box.top + 40) $('#qScroll').scrollTop -= 8;
+    else if (e.clientY > box.bottom - 40) $('#qScroll').scrollTop += 8;
+  });
+  const end = (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const { row, rows, from, to } = drag;
+    drag = null;
+    rows.forEach((r) => { r.style.transform = ''; });
+    row.classList.remove('dragging');
+    if (from !== to) P.moveInQueue(+rows[from].dataset.qi, +rows[to].dataset.qi);
+  };
+  list.addEventListener('pointerup', end);
+  list.addEventListener('pointercancel', end);
+})();
+
 /* ---------- boot ---------- */
 setTimeout(() => {
   const s = $('#splash');
@@ -762,7 +924,7 @@ setTimeout(() => {
     console.error(err);
     toast('Storage isn’t available in this browser mode.', 5000);
   }
-  renderTrack(); renderState(); renderQueueState();
+  renderTrack(); renderState(); renderQueueState(); renderQueue();
   setStage(stageMode, { persist: false, boot: true });
 })();
 

@@ -6,9 +6,18 @@
 <title>Pulse Media Player</title>
 <meta name="description" content="Pulse: a minimal offline music player for your own audio collection.">
 <meta name="theme-color" content="#0d0d0e">
+<script>
+/* Apply the saved theme before anything is drawn, so there's no flash of the wrong colours */
+(function () {
+  var t = 'dark';
+  try { t = (JSON.parse(localStorage.getItem('pulse.settings') || '{}').theme) || 'dark'; } catch (e) {}
+  if (t === 'auto') t = window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  document.documentElement.dataset.theme = t === 'light' ? 'light' : 'dark';
+})();
+</script>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" type="image/png" href="icons/icon-192-v6.png">
-<link rel="apple-touch-icon" href="icons/apple-touch-icon-v6.png">
+<link rel="icon" type="image/png" href="icons/icon-192-v7.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon-v7.png">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Pulse">
@@ -42,6 +51,10 @@
   <symbol id="i-lyrics" viewBox="0 0 24 24"><path d="M4 5h16M4 10h11M4 15h16M4 20h8"/></symbol>
   <symbol id="i-bars" viewBox="0 0 24 24"><path d="M5 20v-7M10 20V5M15 20v-10M20 20v-5"/></symbol>
   <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="19" cy="12" r="1.3" fill="currentColor"/></symbol>
+  <symbol id="i-grip" viewBox="0 0 24 24"><path d="M5 9h14M5 15h14"/></symbol>
+  <symbol id="i-playnext" viewBox="0 0 24 24"><path d="M3 6h11M3 12h7M3 18h7M14 13v7l6-3.5z"/></symbol>
+  <symbol id="i-addq" viewBox="0 0 24 24"><path d="M3 6h14M3 12h14M3 18h8M18 15v6M15 18h6"/></symbol>
   <symbol id="i-note" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM21 16a3 3 0 1 1-6 0 3 3 0 0 1 6 0z"/></symbol>
 </svg>
 
@@ -83,8 +96,8 @@
           <div class="pane" id="paneViz" hidden>
             <canvas id="vizCanvas"></canvas>
             <div class="pane-msg" id="vizMsg" hidden>
-              <p>The visualiser needs the enhanced audio engine</p>
-              <p class="sub">Turn it on in Settings, under Advanced.</p>
+              <p>This style needs the enhanced audio engine</p>
+              <p class="sub">Turn it on in Settings, under Advanced, or pick Record, which works without it.</p>
             </div>
           </div>
 
@@ -98,6 +111,7 @@
         <div class="titles">
           <h1 id="npTitle">Nothing playing</h1>
           <p id="npArtist">Import songs to get started</p>
+          <button class="ctl small q-btn" id="btnQueue" aria-label="Playing now and Up Next"><svg class="ic"><use href="#i-queue"/></svg></button>
         </div>
 
         <div class="seek">
@@ -160,6 +174,7 @@
     </button>
     <button class="ctl js-play" id="miniPlay" aria-label="Play"><svg class="ic"><use href="#i-play"/></svg></button>
     <button class="ctl" id="miniNext" aria-label="Next"><svg class="ic"><use href="#i-next"/></svg></button>
+    <button class="ctl" id="miniQueue" aria-label="Playing now and Up Next"><svg class="ic sm"><use href="#i-queue"/></svg></button>
   </div>
 
   <nav class="nav glass" aria-label="Main">
@@ -188,8 +203,8 @@
 
   <h4 class="set-sec">Appearance</h4>
   <div class="set-row">
-    <div class="lbl"><b>Theme</b><i>Light and dark mode are coming soon</i></div>
-    <div class="seg dormant" aria-disabled="true"><button disabled>Auto</button><button disabled>Light</button><button disabled class="on">Dark</button></div>
+    <div class="lbl"><b>Theme</b><i id="themeSub">Dark</i></div>
+    <div class="seg" id="setTheme"><button data-val="auto">Auto</button><button data-val="light">Light</button><button data-val="dark">Dark</button></div>
   </div>
   <div class="set-row">
     <div class="lbl"><b>Blurred artwork background</b><i>Soft glow from the current cover</i></div>
@@ -251,9 +266,9 @@
   </div>
 
   <h4 class="set-sec">Visualiser</h4>
-  <div class="set-row">
-    <div class="lbl"><b>Style</b></div>
-    <div class="seg" id="setVizStyle"><button data-val="bars">Bars</button><button data-val="wave">Wave</button><button data-val="circle">Circle</button></div>
+  <div class="set-row stack">
+    <div class="lbl"><b>Style</b><i>Record spins even with the enhanced audio engine off</i></div>
+    <div class="seg full" id="setVizStyle"><button data-val="bars">Bars</button><button data-val="wave">Wave</button><button data-val="circle">Circle</button><button data-val="record">Record</button><button data-val="heartbeat">Beat</button></div>
   </div>
   <div class="set-row">
     <div class="lbl"><b>Match artwork colours</b><i>Colours follow the cover of the current song</i></div>
@@ -280,7 +295,7 @@
 <dialog id="aboutSheet" class="sheet tall" aria-label="About">
   <div class="sheet-head"><h3>About</h3><button class="ctl small" id="aboutClose" aria-label="Close"><svg class="ic sm"><use href="#i-x"/></svg></button></div>
   <div class="about-logo"><img src="assets/pulse-logo-v6.png" alt="Pulse Media Player"></div>
-  <p class="about-ver">Version 1.1 (build 20) · Developed by Last Dulani</p>
+  <p class="about-ver">Version 1.2 (build 21) · Developed by Last Dulani</p>
 
   <h4 class="set-sec">Privacy</h4>
   <p>Your music never leaves this device. There are no accounts, no tracking and no uploads. Songs are copied into this app’s private storage and play offline.</p>
@@ -338,6 +353,34 @@
     </div>
   </div>
   <input type="file" id="syFile" hidden>
+</dialog>
+
+<dialog id="songSheet" class="sheet" aria-label="Song options">
+  <div class="song-head">
+    <span class="thumb" id="ssThumb"></span>
+    <span class="meta"><b id="ssTitle"></b><i id="ssArtist"></i></span>
+  </div>
+  <div class="menu">
+    <button data-act="next"><svg class="ic"><use href="#i-playnext"/></svg>Play next</button>
+    <button data-act="queue"><svg class="ic"><use href="#i-addq"/></svg>Add to Up Next</button>
+    <button data-act="delete" class="danger-txt"><svg class="ic"><use href="#i-trash"/></svg>Delete from Pulse</button>
+  </div>
+  <button class="btn glass wide" data-act="cancel">Cancel</button>
+</dialog>
+
+<dialog id="queueSheet" class="sheet tall queue" aria-label="Playing now and Up Next">
+  <div class="sheet-head"><h3>Playing now</h3><button class="ctl small" id="queueClose" aria-label="Close"><svg class="ic sm"><use href="#i-x"/></svg></button></div>
+  <div class="q-scroll" id="qScroll">
+    <div id="qPrevWrap">
+      <button class="q-toggle" id="qPrevToggle">Show earlier songs</button>
+      <ol class="q-list played" id="qPrev" hidden></ol>
+    </div>
+    <ol class="q-list now" id="qNow"></ol>
+    <div class="q-sec"><h4 class="set-sec">Up Next <span id="qCount"></span></h4><button class="q-clear" id="qClear">Clear</button></div>
+    <p class="q-note" id="qNote"></p>
+    <ol class="q-list up" id="qUp"></ol>
+    <p class="q-empty" id="qEmpty" hidden>Nothing up next. In the Library, tap ⋯ on a song to add it.</p>
+  </div>
 </dialog>
 
 <div id="toast" role="status" aria-live="polite"></div>

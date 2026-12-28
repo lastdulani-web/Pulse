@@ -14,10 +14,14 @@ Pulse Media Player/
 ├── manifest.webmanifest    install info (name, icons, colours)
 ├── sw.js                   service worker (offline app shell)
 ├── css/styles.css          onyx + crimson glass styling
-├── js/app.js               UI, import, library, tabs
-├── js/player.js            queue, shuffle, repeat, MediaSession
-├── js/db.js                IndexedDB (tracks + audio blobs)
-├── js/meta.js              ID3 / FLAC / M4A tag + cover reader
+├── js/app.js               UI, import, library, queue sheet, settings, theme
+├── js/player.js            two-deck playback, queue, shuffle, repeat, MediaSession, call recovery
+├── js/db.js                IndexedDB (tracks + audio blobs), reconnects if iPhone drops it
+├── js/meta.js              ID3 / FLAC / M4A tag + cover reader, .lrc lyrics
+├── js/analyse.js           silence + loudness analysis
+├── js/viz.js               visualiser (bars, wave, circle, record, beat)
+├── js/sync.js              lyrics sync tool
+├── fonts/                  Outfit typeface
 ├── assets/                 splash logo, wordmark
 └── icons/                  app icons (192, 512, maskable, Apple)
 ```
@@ -47,8 +51,17 @@ Library → Import songs (pick files) or Import folder. On iPhone, tap Browse in
 
 ## Updating the app
 
-Edit your files, then change `VERSION` in `sw.js` (e.g. `pulse-v8`) and upload again. Phones fetch the new version on their next launch (close and reopen the app once or twice).
+Edit your files, then change `VERSION` in `sw.js` (e.g. from `pulse-v21` to `pulse-v22`) and upload again. Phones fetch the new version on their next launch (close and reopen the app once or twice).
 
+
+## New in version 1.2
+
+- **Playing now / Up Next:** tap the queue icon next to the song title (or on the mini player). See what's playing, earlier songs and what's next. Drag the ≡ handle to reorder, × to remove, tap a song to jump to it.
+- **Song options:** tap ⋯ on any library song for Play next, Add to Up Next or Delete.
+- **Light theme:** Settings → Appearance → Theme: Auto, Light or Dark.
+- **Two new visualiser styles:** Record (a spinning vinyl with the song's cover as its label; the tonearm lifts when you pause, and it works without the enhanced audio engine) and Beat (a heart-monitor trace that beats with the music).
+- **New icons:** cream background, rounded corners for PC. A red set is included in `red-icons/` if you prefer it: copy those four files over the ones in `icons/`.
+- **More reliable after phone calls:** storage reconnects, stuck playback recovers.
 
 ## New in version 1.1
 
@@ -63,5 +76,5 @@ Edit your files, then change `VERSION` in `sw.js` (e.g. `pulse-v8`) and upload a
 
 - iPhone volume: Safari does not let web apps change volume, so the slider is hidden there and the hardware buttons are used.
 - iPhone storage: install to the Home Screen. Safari can clear data for websites that are not installed and unused for a while; installed apps are treated better. Large collections are limited by the space your browser gives the app.
-- Playback runs through a single audio element, so tracks change instantly rather than crossfading.
+- iPhone lock screen: iPhone shows 10-second skip buttons for home-screen web apps instead of previous/next. They still work; it's an iPhone limit.
 - Metadata: if a file has no tags, the title and artist are taken from the file name ("Artist - Title.mp3").

@@ -5,6 +5,8 @@
 //    leveller and the visualiser. It is only created when one of those is used, so
 //    plain playback stays exactly as simple as before.
 //  - Silence trimming, queue, shuffle/repeat, MediaSession and resume.
+//  - Recovery after interruptions (phone calls, Siri, alarms): if the sound engine
+//    does not come back, it is rebuilt with fresh audio decks.
 import * as db from './db.js';
 
 export const cfg = { engine: true, crossfade: 0, trim: false, trimSense: 'normal', level: 'off' };
@@ -18,6 +20,9 @@ export const S = {
   repeat: 'off',    // 'off' | 'all' | 'one'
 };
 
+// iPhone / iPad (iPadOS reports itself as a Mac with a touch screen)
+const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
 // iOS ignores audio.volume (it is read-only there), so the UI hides the slider.
 export const volumeSupported = (() => { const a = new Audio(); a.volume = 0.5; return a.volume === 0.5; })();
 
@@ -25,12 +30,22 @@ const listeners = { track: [], state: [], time: [], queue: [], error: [] };
 export const on = (ev, fn) => listeners[ev].push(fn);
 const emit = (ev, arg) => listeners[ev].forEach((fn) => fn(arg));
 
+const waitFor = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(r, ms))]);
+
+/* ---------- interruption tracking ---------- */
+let userPaused = false;       // the listener (or the app on their behalf) paused
+let callPausedAt = 0;         // when a phone call / Siri interrupted playback
+let suspect = false;          // the engine may be stuck after an interruption
+const CALL_RESUME_WINDOW = 30 * 60000;
+
 /* ---------- decks ---------- */
 function makeDeck() {
   const el = new Audio();
   el.preload = 'auto';
   el.setAttribute('playsinline', '');
-  return { el, url: null, id: null, tok: 0, src: null, lvl: null, fade: null, agcOn: false, agcDb: 0, smooth: null };
+  const d = { el, url: null, id: null, tok: 0, src: null, lvl: null, fade: null, agcOn: false, agcDb: 0, smooth: null };
+  wireDeck(d);
+  return d;
 }
 const decks = [makeDeck(), makeDeck()];
 let ai = 0;
@@ -48,6 +63,7 @@ export function coverURL(t) {
 }
 function dropCover(id) {
   if (covers.has(id)) { URL.revokeObjectURL(covers.get(id)); covers.delete(id); }
+  artData.delete(id);
 }
 
 /* ---------- queue ---------- */
@@ -75,6 +91,7 @@ export function setCatalog(tracks) {
 }
 
 export async function playList(ids, startId) {
+  userPaused = false;
   S.list = ids.slice();
   buildQueue(startId);
   emit('queue');
@@ -82,6 +99,7 @@ export async function playList(ids, startId) {
 }
 
 export async function jumpTo(queueIndex) {
+  userPaused = false;
   emit('queue');
   await switchTo(queueIndex, { play: true });
 }
@@ -98,6 +116,56 @@ export function cycleRepeat() {
   S.repeat = S.repeat === 'off' ? 'all' : S.repeat === 'all' ? 'one' : 'off';
   emit('queue');
   save();
+}
+
+/* ---------- queue editing (Up Next) ---------- */
+// The queue is S.queue; everything after S.idx is "Up Next".
+export const queueInfo = () => ({ queue: S.queue.slice(), idx: S.idx, shuffle: S.shuffle, repeat: S.repeat });
+
+function queueChanged() {
+  pendingQueue = null;          // a hand-edited queue replaces any planned reshuffle
+  emit('queue');
+  save();
+}
+
+// Play this song right after the current one
+export function playNext(id) {
+  if (!S.map.has(id)) return;
+  if (!current()) { playList([id], id); return; }
+  if (!S.list.includes(id)) S.list.push(id);
+  S.queue.splice(S.idx + 1, 0, id);
+  queueChanged();
+}
+
+// Add this song to the end of Up Next
+export function addToQueue(id) {
+  if (!S.map.has(id)) return;
+  if (!current()) { playList([id], id); return; }
+  if (!S.list.includes(id)) S.list.push(id);
+  S.queue.push(id);
+  queueChanged();
+}
+
+// Remove an upcoming song (by its position in the queue)
+export function removeFromQueue(qi) {
+  if (qi <= S.idx || qi >= S.queue.length) return;
+  S.queue.splice(qi, 1);
+  queueChanged();
+}
+
+// Move an upcoming song to another upcoming position
+export function moveInQueue(from, to) {
+  if (from <= S.idx || to <= S.idx || from >= S.queue.length || to >= S.queue.length || from === to) return;
+  const [id] = S.queue.splice(from, 1);
+  S.queue.splice(to, 0, id);
+  queueChanged();
+}
+
+// Empty Up Next (the current song keeps playing)
+export function clearUpNext() {
+  if (S.idx < 0) return;
+  S.queue = S.queue.slice(0, S.idx + 1);
+  queueChanged();
 }
 
 /* ---------- silence trimming ---------- */
@@ -184,31 +252,37 @@ function ensureEngine() {
   if (!ctx) {
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
-      ctx = new AC({ latencyHint: 'playback' });
+      const c = new AC({ latencyHint: 'playback' });
+      ctx = c;
       const n = {};
-      n.mix = ctx.createGain();
-      n.comp = ctx.createDynamicsCompressor();
-      n.lim = ctx.createDynamicsCompressor();
-      n.an = ctx.createAnalyser();
+      n.mix = c.createGain();
+      n.comp = c.createDynamicsCompressor();
+      n.lim = c.createDynamicsCompressor();
+      n.an = c.createAnalyser();
       n.an.fftSize = 2048;
       n.an.smoothingTimeConstant = 0.72;
       n.an.minDecibels = -88;
       n.an.maxDecibels = -12;
-      n.mix.connect(n.comp); n.comp.connect(n.lim); n.lim.connect(n.an); n.an.connect(ctx.destination);
+      n.mix.connect(n.comp); n.comp.connect(n.lim); n.lim.connect(n.an); n.an.connect(c.destination);
       decks.forEach((d) => {
-        d.src = ctx.createMediaElementSource(d.el);
-        d.lvl = ctx.createGain();
-        d.fade = ctx.createGain();
+        d.src = c.createMediaElementSource(d.el);
+        d.lvl = c.createGain();
+        d.fade = c.createGain();
         d.src.connect(d.lvl); d.lvl.connect(d.fade); d.fade.connect(n.mix);
       });
       nodes = n;
-      // Phone calls, lock screen etc. can pause the audio context: wake it back up.
-      ctx.onstatechange = () => {
-        if ((ctx.state === 'suspended' || ctx.state === 'interrupted') && !audio.paused) ctx.resume().catch(() => {});
+      c.onstatechange = () => {
+        if (c !== ctx) return;                               // an old engine that was replaced
+        if (c.state === 'interrupted') {                    // iPhone: phone call, Siri, alarm
+          suspect = true;
+          if (!audio.paused || Date.now() - lastSystemPause < 3000) callPausedAt = Date.now();
+        } else if (c.state === 'suspended') {
+          suspect = true;
+          if (!audio.paused) c.resume().catch(() => {});
+        } else if (c.state === 'running') {
+          resumeAfterCall();
+        }
       };
-      document.addEventListener('visibilitychange', () => {
-        if (!document.hidden && ctx && ctx.state !== 'running' && !audio.paused) ctx.resume().catch(() => {});
-      });
       applyDynamics();
       decks.forEach((d) => setDeckLevel(d, S.map.get(d.id)));
     } catch (e) {
@@ -232,6 +306,89 @@ export function configure(patch) {
   Object.assign(cfg, patch);
   reapply();
 }
+
+/* ---------- interruption recovery ---------- */
+// True when the engine's clock is actually moving (iOS can report "running" while stuck).
+async function engineHealthy() {
+  if (!ctx) return true;
+  if (ctx.state !== 'running') await waitFor(ctx.resume().catch(() => {}), 1500);
+  if (!ctx || ctx.state !== 'running') return false;
+  const t0 = ctx.currentTime;
+  await new Promise((r) => setTimeout(r, 150));
+  return !!ctx && ctx.currentTime > t0;
+}
+
+// Throws away the stuck engine and both audio elements, then reloads the current song
+// at the same position on fresh ones. The old elements can't be reused: once an element
+// is joined to an engine it can only ever play through that engine.
+async function rebuildAudio(andPlay) {
+  const t = current();
+  const old = act();
+  const pos = old.el.currentTime || 0;
+  const vol = old.el.volume;
+  switchToken++;
+  transitioning = false;
+  const oldCtx = ctx;
+  ctx = null; nodes = null; suspect = false;
+  decks.forEach((d) => {
+    d.tok++;
+    try { d.el.pause(); } catch {}
+    d.el.removeAttribute('src');
+    try { d.el.load(); } catch {}
+    if (d.url) { URL.revokeObjectURL(d.url); d.url = null; }
+    d.id = null;
+  });
+  if (oldCtx) { oldCtx.onstatechange = null; oldCtx.close().catch(() => {}); }
+  decks[0] = makeDeck();
+  decks[1] = makeDeck();
+  if (volumeSupported) decks.forEach((d) => { d.el.volume = vol; });
+  ai = 0;
+  audio = decks[0].el;
+  if (needsEngine()) ensureEngine();
+  if (!t) { emit('state'); emit('time'); return false; }
+  const ok = await prepare(decks[0], t.id);
+  if (!ok) return false;
+  await place(decks[0], t, pos);
+  setDeckLevel(decks[0], t);
+  emit('state'); emit('time');
+  updateSession(t);
+  if (!andPlay) return true;
+  return playEl(decks[0].el);
+}
+
+// Play when the engine may be stuck: try the quick way first (still inside the tap,
+// which iPhone needs), then check, and rebuild if the sound didn't come back.
+async function recoverAndPlay() {
+  const el = audio;
+  const c = ctx;
+  if (c) c.resume().catch(() => {});
+  const playP = el.play().catch(() => {});
+  if (await engineHealthy()) {
+    suspect = false;
+    await waitFor(playP, 3000);
+    if (!el.paused) return true;
+  }
+  console.warn('Audio engine stuck after an interruption: rebuilding');
+  const ok = await rebuildAudio(true);
+  if (!ok) emit('error', 'Tap play again to continue.');
+  return ok;
+}
+
+// After a phone call: carry on if the call interrupted playback, the listener hasn't
+// paused since, and the call didn't last more than half an hour.
+function resumeAfterCall() {
+  if (!callPausedAt || userPaused || !audio.paused || !current()) return;
+  if (Date.now() - callPausedAt > CALL_RESUME_WINDOW) { callPausedAt = 0; return; }
+  callPausedAt = 0;
+  play();
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  if (ctx && ctx.state !== 'running' && !audio.paused) ctx.resume().catch(() => {});
+  if (callPausedAt) resumeAfterCall();
+});
+window.addEventListener('pageshow', () => { if (callPausedAt) resumeAfterCall(); });
 
 /* ---------- first-tap unlock ---------- */
 // Phones only let a media element start playing after a tap. Starting the spare deck
@@ -302,9 +459,16 @@ async function place(d, t, startAt) {
   try { d.el.currentTime = st || 0; } catch { /* ignore */ }
 }
 
+// el.play() is called straight away (so it still counts as part of a tap), and is
+// never waited on for more than 4 seconds: after a call iPhone can leave it hanging
+// forever, which used to freeze the player.
 async function playEl(el) {
   if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
-  try { await el.play(); return true; } catch { return false; }
+  let p;
+  try { p = el.play(); } catch { return false; }
+  if (!p || !p.then) return !el.paused;
+  const res = await waitFor(p.then(() => true, () => false), 4000);
+  return res === true || !el.paused;
 }
 
 const CURVE_IN = new Float32Array(64).map((_, i) => Math.sin((i / 63) * Math.PI / 2));
@@ -423,6 +587,8 @@ function resetPlayer() {
   switchToken++;
   transitioning = false;
   pendingQueue = null;
+  userPaused = true;
+  callPausedAt = 0;
   decks.forEach((d) => {
     d.tok++;
     d.el.pause();
@@ -437,10 +603,23 @@ function resetPlayer() {
 }
 
 /* ---------- transport ---------- */
+export function play() {
+  if (!current()) return Promise.resolve(false);
+  userPaused = false;
+  callPausedAt = 0;
+  if (ctx && (suspect || ctx.state !== 'running')) return recoverAndPlay();
+  return playEl(audio);
+}
+
+export function pause() {
+  userPaused = true;
+  callPausedAt = 0;
+  audio.pause();
+}
+
 export function toggle() {
   if (!current()) return;
-  if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
-  if (audio.paused) audio.play().catch(() => {}); else audio.pause();
+  if (audio.paused) play(); else pause();
 }
 
 export function seek(sec) {
@@ -481,15 +660,17 @@ export async function next(auto = false) {
   }
   const ni = targetNext();
   if (ni == null) {
-    if (auto) { audio.pause(); audio.currentTime = startOf(current()); }
+    if (auto) { pause(); audio.currentTime = startOf(current()); }
     return;
   }
+  if (!auto) userPaused = false;
   await switchTo(ni, { play: true });
 }
 
 export async function prev() {
   if (!S.queue.length) return;
   if (audio.currentTime > startOf(current()) + 3) { audio.currentTime = startOf(current()); return; }
+  userPaused = false;
   if (S.idx > 0) return switchTo(S.idx - 1, { play: true });
   if (S.repeat === 'all') return switchTo(S.queue.length - 1, { play: true });
   audio.currentTime = startOf(current());
@@ -531,7 +712,7 @@ setInterval(() => {
 
   const ni = targetNext();
   if (ni == null) {
-    if (end < dur - 0.1) { el.pause(); el.currentTime = startOf(t); }   // trimmed end of the last song
+    if (end < dur - 0.1) { pause(); el.currentTime = startOf(t); }   // trimmed end of the last song
     return;
   }
   switchTo(ni, { play: true, fade: fadeSec });
@@ -566,22 +747,52 @@ export async function removeTrack(id) {
 export function clearAll() {
   covers.forEach((u) => URL.revokeObjectURL(u));
   covers.clear();
+  artData.clear();
   S.map.clear(); S.list = []; S.queue = [];
   resetPlayer();
   try { localStorage.removeItem('afrobox.state'); } catch {}
 }
 
-/* ---------- MediaSession ---------- */
+/* ---------- MediaSession (lock screen, notification, headphones) ---------- */
 const setPlayback = (state) => { if ('mediaSession' in navigator) navigator.mediaSession.playbackState = state; };
 
-function updateSession(t) {
-  if (!('mediaSession' in navigator)) return;
-  const art = coverURL(t) || new URL('icons/icon-512-v6.png', document.baseURI).href;
+// The lock screen can't always load the app's private blob: links, so cover art is
+// handed over as a data: URL instead (worked out once per song, then kept).
+const artData = new Map();
+const APP_ART = () => new URL('icons/icon-512-v7.png', document.baseURI).href;
+function coverDataURL(t) {
+  return new Promise((resolve) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(fr.result);
+    fr.onerror = () => resolve(null);
+    fr.readAsDataURL(t.cover);
+  });
+}
+
+function setMeta(t, src, type) {
   navigator.mediaSession.metadata = new MediaMetadata({
     title: t.title,
     artist: t.artist || 'Unknown artist',
     album: t.album || 'Pulse Media Player',
-    artwork: [{ src: art, sizes: '512x512', type: t.cover ? t.cover.type : 'image/png' }],
+    artwork: [
+      { src, sizes: '512x512', type },
+      { src, sizes: '256x256', type },
+    ],
+  });
+}
+
+function updateSession(t) {
+  if (!('mediaSession' in navigator) || !t) return;
+  if (!t.cover) { setMeta(t, APP_ART(), 'image/png'); return; }
+  const type = t.cover.type || 'image/jpeg';
+  const cached = artData.get(t.id);
+  if (cached) { setMeta(t, cached, type); return; }
+  setMeta(t, APP_ART(), 'image/png');                    // show something straight away
+  coverDataURL(t).then((src) => {
+    if (!src) return;
+    artData.set(t.id, src);
+    const cur = current();
+    if (cur && cur.id === t.id) setMeta(t, src, type);
   });
 }
 
@@ -601,23 +812,51 @@ function updatePosition() {
 
 function initSession() {
   if (!('mediaSession' in navigator)) return;
+  // Clear the skip buttons first, before anything else is set up
+  if (IOS) {
+    try { navigator.mediaSession.setActionHandler('seekbackward', null); } catch {}
+    try { navigator.mediaSession.setActionHandler('seekforward', null); } catch {}
+  }
   const set = (action, fn) => { try { navigator.mediaSession.setActionHandler(action, fn); } catch { /* unsupported */ } };
-  set('play', () => { if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {}); audio.play().catch(() => {}); });
-  set('pause', () => audio.pause());
+  set('play', () => { play(); });
+  set('pause', () => pause());
   set('previoustrack', () => prev());
   set('nexttrack', () => next(false));
   set('seekto', (d) => seek(d.seekTime));
-  set('seekbackward', (d) => seek(audio.currentTime - (d.seekOffset || 10)));
-  set('seekforward', (d) => seek(audio.currentTime + (d.seekOffset || 10)));
-  set('stop', () => { audio.pause(); audio.currentTime = 0; });
+  set('stop', () => { pause(); audio.currentTime = startOf(current()); });
+  // iPhone shows "skip 10 seconds" buttons INSTEAD of previous/next whenever these two
+  // are set, so they are only offered on other devices.
+  if (IOS) {
+    set('seekbackward', null);
+    set('seekforward', null);
+  } else {
+    set('seekbackward', (d) => seek(audio.currentTime - (d.seekOffset || 10)));
+    set('seekforward', (d) => seek(audio.currentTime + (d.seekOffset || 10)));
+  }
 }
 
 /* ---------- audio events (only the audible deck reports) ---------- */
-decks.forEach((d) => {
+let lastSystemPause = 0;
+
+function wireDeck(d) {
   const el = d.el;
   const onEl = (ev, fn) => el.addEventListener(ev, (e) => { if (el === audio) fn(e); });
-  onEl('play', () => { setPlayback('playing'); emit('state'); updatePosition(); });
-  onEl('pause', () => { setPlayback('paused'); emit('state'); updatePosition(); save(); });
+  onEl('play', () => {
+    setPlayback('playing');
+    initSession();   // iPhone can forget the button setup when a new audio element takes over
+    // iPhone sometimes drops the lock-screen details after a call or a deck change
+    if ('mediaSession' in navigator && !navigator.mediaSession.metadata) updateSession(current());
+    emit('state'); updatePosition();
+  });
+  onEl('pause', () => {
+    // A pause nobody in the app asked for: a call, Siri, an alarm or headphones coming out.
+    if (!userPaused && !el.ended) {
+      lastSystemPause = Date.now();
+      suspect = true;
+      if (ctx && ctx.state === 'interrupted') callPausedAt = Date.now();
+    }
+    setPlayback('paused'); emit('state'); updatePosition(); save();
+  });
   onEl('timeupdate', () => {
     emit('time');
     const now = Date.now();
@@ -636,7 +875,7 @@ decks.forEach((d) => {
     emit('error', `Couldn’t play “${t.title}”.`);
     if (S.queue.length > 1) next(true);
   });
-});
+}
 
 /* ---------- persistence ---------- */
 function save() {
