@@ -35,6 +35,7 @@ const waitFor = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(r, ms)
 /* ---------- interruption tracking ---------- */
 let userPaused = false;       // the listener (or the app on their behalf) paused
 let callPausedAt = 0;         // when a phone call / Siri interrupted playback
+let lastInterruptAt = 0;      // when iPhone last put the engine on hold
 let suspect = false;          // the engine may be stuck after an interruption
 const CALL_RESUME_WINDOW = 30 * 60000;
 
@@ -116,6 +117,56 @@ export function cycleRepeat() {
   S.repeat = S.repeat === 'off' ? 'all' : S.repeat === 'all' ? 'one' : 'off';
   emit('queue');
   save();
+}
+
+/* ---------- queue editing (Up Next) ---------- */
+// The queue is S.queue; everything after S.idx is "Up Next".
+export const queueInfo = () => ({ queue: S.queue.slice(), idx: S.idx, shuffle: S.shuffle, repeat: S.repeat });
+
+function queueChanged() {
+  pendingQueue = null;          // a hand-edited queue replaces any planned reshuffle
+  emit('queue');
+  save();
+}
+
+// Play this song right after the current one
+export function playNext(id) {
+  if (!S.map.has(id)) return;
+  if (!current()) { playList([id], id); return; }
+  if (!S.list.includes(id)) S.list.push(id);
+  S.queue.splice(S.idx + 1, 0, id);
+  queueChanged();
+}
+
+// Add this song to the end of Up Next
+export function addToQueue(id) {
+  if (!S.map.has(id)) return;
+  if (!current()) { playList([id], id); return; }
+  if (!S.list.includes(id)) S.list.push(id);
+  S.queue.push(id);
+  queueChanged();
+}
+
+// Remove an upcoming song (by its position in the queue)
+export function removeFromQueue(qi) {
+  if (qi <= S.idx || qi >= S.queue.length) return;
+  S.queue.splice(qi, 1);
+  queueChanged();
+}
+
+// Move an upcoming song to another upcoming position
+export function moveInQueue(from, to) {
+  if (from <= S.idx || to <= S.idx || from >= S.queue.length || to >= S.queue.length || from === to) return;
+  const [id] = S.queue.splice(from, 1);
+  S.queue.splice(to, 0, id);
+  queueChanged();
+}
+
+// Empty Up Next (the current song keeps playing)
+export function clearUpNext() {
+  if (S.idx < 0) return;
+  S.queue = S.queue.slice(0, S.idx + 1);
+  queueChanged();
 }
 
 /* ---------- silence trimming ---------- */
@@ -223,9 +274,14 @@ function ensureEngine() {
       nodes = n;
       c.onstatechange = () => {
         if (c !== ctx) return;                               // an old engine that was replaced
-        if (c.state === 'interrupted') {                    // iPhone: phone call, Siri, alarm
+        if (c.state === 'interrupted') {
+          // iPhone puts the engine on hold both when the app is minimised and during a call.
+          // Minimised: the music is still meant to be playing, so wake the engine straight away.
+          // Call: iPhone also pauses the music (see the 'pause' handler), so we wait for it to end.
           suspect = true;
-          if (!audio.paused || Date.now() - lastSystemPause < 3000) callPausedAt = Date.now();
+          lastInterruptAt = Date.now();
+          if (!audio.paused && !userPaused) c.resume().catch(() => {});
+          if (Date.now() - lastSystemPause < 3000) callPausedAt = Date.now();
         } else if (c.state === 'suspended') {
           suspect = true;
           if (!audio.paused) c.resume().catch(() => {});
@@ -333,7 +389,19 @@ function resumeAfterCall() {
   play();
 }
 
+// Keep the engine awake while music should be playing (minimised, locked screen...)
+function keepAlive() {
+  if (callPausedAt) {
+    // During a call: leave the engine alone, but carry on as soon as iPhone lets go of it
+    if (ctx && ctx.state === 'running') resumeAfterCall();
+    return;
+  }
+  if (ctx && ctx.state !== 'running' && !audio.paused && !userPaused) ctx.resume().catch(() => {});
+}
+setInterval(keepAlive, 1500);
+
 document.addEventListener('visibilitychange', () => {
+  keepAlive();
   if (document.hidden) return;
   if (ctx && ctx.state !== 'running' && !audio.paused) ctx.resume().catch(() => {});
   if (callPausedAt) resumeAfterCall();
@@ -709,7 +777,7 @@ const setPlayback = (state) => { if ('mediaSession' in navigator) navigator.medi
 // The lock screen can't always load the app's private blob: links, so cover art is
 // handed over as a data: URL instead (worked out once per song, then kept).
 const artData = new Map();
-const APP_ART = () => new URL('icons/icon-512-v6.png', document.baseURI).href;
+const APP_ART = () => new URL('icons/icon-512-v7.png', document.baseURI).href;
 function coverDataURL(t) {
   return new Promise((resolve) => {
     const fr = new FileReader();
@@ -803,7 +871,7 @@ function wireDeck(d) {
     if (!userPaused && !el.ended) {
       lastSystemPause = Date.now();
       suspect = true;
-      if (ctx && ctx.state === 'interrupted') callPausedAt = Date.now();
+      if (ctx && (ctx.state === 'interrupted' || Date.now() - lastInterruptAt < 5000)) callPausedAt = Date.now();
     }
     setPlayback('paused'); emit('state'); updatePosition(); save();
   });
